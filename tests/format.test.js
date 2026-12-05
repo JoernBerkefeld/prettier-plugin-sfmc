@@ -684,6 +684,256 @@ describe('AMPscript inside script and style elements', () => {
     });
 });
 
+// ── Browser script whose tags are written by AMPscript ───────────────────────
+
+/**
+ * Formats twice and checks the second pass changes nothing.
+ *
+ * @param {string} input Source text.
+ * @param {object} [options] Extra Prettier options.
+ * @returns {Promise.<string>} The formatted text.
+ */
+async function formatStable(input, options) {
+    const result = await format(input, options);
+    expect(await format(result, options)).toBe(result);
+    expect(result).not.toContain('ampscriptregion');
+    return result;
+}
+
+/**
+ * Parses JavaScript and drops positions and comment texts (Prettier
+ * re-indents block comments), keeping the comment count.
+ *
+ * @param {string} code JavaScript source.
+ * @returns {Promise.<object>} Comparable syntax tree.
+ */
+async function syntaxOf(code) {
+    const { ast } = await prettier.__debug.parse(code, { parser: 'babel' });
+    const dropped = new Set([
+        'start',
+        'end',
+        'loc',
+        'range',
+        'extra',
+        'comments',
+        'leadingComments',
+        'trailingComments',
+        'innerComments',
+    ]);
+    const tree = JSON.parse(
+        JSON.stringify(ast, (key, value) =>
+            dropped.has(key) || key.startsWith('__') ? undefined : value,
+        ),
+    );
+    return { tree, comments: ast.comments.length };
+}
+
+/**
+ * Returns the text between the first AMPscript `<script>` tag expression and
+ * the closing one that follows.
+ *
+ * @param {string} text Document text.
+ * @returns {string} The script body.
+ */
+function bodyOf(text) {
+    return /script>["']?\)\s*=%%([\s\S]*?)%%=\s*Concat/i.exec(text)[1];
+}
+
+describe('browser script written by AMPscript', () => {
+    const OPEN = '%%=Concat("<", "script>")=%%';
+    const CLOSE = '%%=Concat("<", "/script>")=%%';
+    const BODY = '\nvar a=1\n// note\nif (a) { b() }\n';
+    const FORMATTED_BODY = '\n    var a = 1;\n    // note\n    if (a) {\n        b();\n    }\n';
+
+    test('formats the body as JavaScript and keeps the tags as AMPscript', async () => {
+        const result = await formatStable(`<p>x</p>\n${OPEN}${BODY}${CLOSE}\n`);
+        expect(result).toBe(
+            `<p>x</p>\n%%= Concat('<', 'script>') =%%${FORMATTED_BODY}%%= Concat('<', '/script>') =%%`,
+        );
+    });
+
+    test.each([
+        ['double quotes', '%%=Concat("<", "script>")=%%', '%%=Concat("<", "/script>")=%%'],
+        ['single quotes', "%%=Concat('<','script>')=%%", "%%=Concat('<','/script>')=%%"],
+        [
+            'lower case, mixed quotes',
+            '%%=concat(\'<\', "script>")=%%',
+            '%%=concat("</", \'script>\')=%%',
+        ],
+        [
+            'upper case, extra spaces',
+            '%%= CONCAT(  "<" ,  "script>" ) =%%',
+            '%%= CONCAT( "<" , "/script>" ) =%%',
+        ],
+        [
+            'nested Concat',
+            '%%=Concat("<", Concat("scr", "ipt>"))=%%',
+            '%%=Concat(Concat("<", "/"), "script>")=%%',
+        ],
+        ['tags in upper case', '%%=Concat("<", "SCRIPT>")=%%', '%%=Concat("<", "/Script >")=%%'],
+    ])('recognises the spelling: %s', async (_name, open, close) => {
+        const result = await formatStable(`<p>x</p>\n${open}${BODY}${close}\n`);
+        expect(result.slice(result.indexOf('=%%') + 3, result.lastIndexOf('%%='))).toBe(
+            FORMATTED_BODY,
+        );
+    });
+
+    test.each([
+        ['type="text/javascript"', `%%=Concat("<", 'script type="text/javascript">')=%%`],
+        ["type='module' defer", `%%=Concat("<", "script type='module' defer>")=%%`],
+        ['no type, other attributes', '%%=Concat("<", "script async data-x=1>")=%%'],
+    ])('formats a tag with attributes: %s', async (_name, open) => {
+        const result = await formatStable(`<p>x</p>\n${open}${BODY}${CLOSE}\n`);
+        expect(result).toContain(FORMATTED_BODY);
+    });
+
+    test('keeps the body of a non-JavaScript type as written', async () => {
+        const body = '\n  <b>{{x}}</b>\n';
+        const result = await formatStable(
+            `<p>x</p>\n%%=Concat("<", 'script type="text/x-template">')=%%${body}${CLOSE}\n`,
+        );
+        expect(result).toContain(`=%%${body}%%=`);
+    });
+
+    test('handles AMPscript in the body like in a real script element', async () => {
+        const result = await formatStable(
+            `<p>x</p>\n${OPEN}\nvar n='%%=v(@Name)=%%'\nvar l="%%=Lookup('a','b','c',@d)=%%"\n%%[ set @x = 1 ]%%\n${CLOSE}\n`,
+        );
+        expect(result).toContain("    var n = '%%=v(@Name)=%%';\n");
+        expect(result).toContain("    var l = \"%%=Lookup('a','b','c',@d)=%%\";\n");
+        expect(result).toContain('    %%[ set @x = 1 ]%%');
+    });
+
+    test('indents the element like a real script element', async () => {
+        const result = await formatStable(`<div>\n${OPEN}\nvar a=1\n${CLOSE}\n</div>\n`);
+        expect(result).toBe(
+            "<div>\n    %%= Concat('<', 'script>') =%%\n        var a = 1;\n    %%= Concat('<', '/script>') =%%\n</div>",
+        );
+    });
+
+    test('formats a document without other HTML', async () => {
+        const result = await formatStable(`${OPEN}\nvar a=1\n${CLOSE}\n`);
+        expect(result).toBe(
+            "%%= Concat('<', 'script>') =%%\n    var a = 1;\n%%= Concat('<', '/script>') =%%",
+        );
+    });
+
+    test('keeps a body that is not valid JavaScript exactly as written', async () => {
+        const body = '\n  var a = ;\n      if (x {\n';
+        const result = await formatStable(`<p>x</p>\n${OPEN}${body}${CLOSE}\n<p>after</p>\n`);
+        expect(result).toBe(
+            `<p>x</p>\n%%= Concat('<', 'script>') =%%${body}%%= Concat('<', '/script>') =%%\n<p>after</p>`,
+        );
+    });
+
+    test('keeps everything after an opening tag without a closing one as written', async () => {
+        const rest = '\n  var a=1\n<p>   y   </p>\n';
+        const result = await formatStable(`<p>x</p>\n${OPEN}${rest}`);
+        expect(result).toBe(`<p>x</p>\n%%= Concat('<', 'script>') =%%${rest}`);
+    });
+
+    test('keeps the text after an unclear script tag as written up to the closing tag', async () => {
+        const body = '\n  some   text\n';
+        const result = await formatStable(
+            `<p>x</p>\n%%=Concat("<script", " src=x")=%%${body}${CLOSE}\n<p>   y   </p>\n`,
+        );
+        expect(result).toBe(
+            `<p>x</p>\n%%= Concat('<script', ' src=x') =%%${body}%%= Concat('<', '/script>') =%%\n<p>y</p>`,
+        );
+    });
+
+    test('keeps a body containing a closing script tag as written', async () => {
+        const body = "\nvar s = '</script>'\n";
+        const result = await formatStable(`<p>x</p>\n${OPEN}${body}${CLOSE}\n`);
+        expect(result).toContain(`=%%${body}%%=`);
+    });
+
+    test('keeps the body as written when the HTML cannot be parsed (stray closing tag)', async () => {
+        const body = '\nvar a=1\n// c\nb()\n';
+        const result = await formatStable(`</td></tr>\n${OPEN}${body}${CLOSE}\n`);
+        expect(result).toContain(`=%%${body}%%=`);
+    });
+
+    test('keeps the body as written under prettier-ignore and formats the rest', async () => {
+        const input = `<div><p>   a   </p></div>\n<!-- prettier-ignore -->\n${OPEN}\nvar a=1\n${CLOSE}\n<div><p>   b   </p></div>\n`;
+        const result = await formatStable(input);
+        expect(result).toContain('\nvar a=1\n');
+        expect(result).toContain('<div><p>b</p></div>');
+    });
+
+    test.each(['textarea', 'title'])(
+        'finds no script inside a %s element and formats the rest',
+        async (name) => {
+            const result = await formatStable(
+                `<${name}>${OPEN}x${CLOSE}</${name}>\n<div><p>   b   </p></div>\n`,
+            );
+            expect(result).toContain('<div><p>b</p></div>');
+        },
+    );
+
+    test('leaves a document that already uses the marker attribute to the existing path', async () => {
+        const input = `<script ampscriptregion0>\n    var q = 1;\n</script>\n${OPEN}\nvar a=1\n${CLOSE}\n`;
+        const result = await format(input);
+        expect(result).toContain('<script ampscriptregion0>\n    var q = 1;\n</script>');
+        expect(result).not.toContain('    var a = 1;');
+    });
+
+    // Not a clean closing tag, so the opening one has no closing expression.
+    test('does not accept a closing value with extra text as the closing tag', async () => {
+        const rest = '\nvar a=1\n%%=Concat("<", "/script> x")=%%\n<p>   y   </p>\n';
+        const result = await formatStable(`<p>x</p>\n${OPEN}${rest}`);
+        expect(result).toBe(`<p>x</p>\n%%= Concat('<', 'script>') =%%${rest}`);
+    });
+
+    test('keeps the body as written with embeddedLanguageFormatting "off"', async () => {
+        const result = await formatStable(`<p>x</p>\n${OPEN}${BODY}${CLOSE}\n`, {
+            embeddedLanguageFormatting: 'off',
+        });
+        expect(result).toContain(`=%%${BODY}%%=`);
+    });
+
+    // Expected output below is the same as before script regions existed.
+    test('leaves a server-side tag (runat=server) to the existing path', async () => {
+        const result = await formatStable(
+            `<p>x</p>\n%%=Concat("<", "script runat=server>")=%%\nvar a=1\n${CLOSE}\n`,
+        );
+        expect(result).toBe(
+            "<p>x</p>\n%%= Concat('<', 'script runat=server>') =%% var a=1 %%= Concat('<', '/script>') =%%",
+        );
+    });
+
+    test('does not change an unrelated Concat', async () => {
+        const result = await formatStable('<p>x</p>\n%%=Concat("a", "b")=%%\nsome    text\n');
+        expect(result).toBe("<p>x</p>\n%%= Concat('a', 'b') =%% some text");
+    });
+
+    test('ignores a tag expression inside an attribute value', async () => {
+        const result = await formatStable(
+            `<a title="%%=Concat('<', 'script>')=%%">x</a>\n<p>some    text</p>\n${CLOSE}\n`,
+        );
+        expect(result).toContain('<p>some text</p>');
+    });
+
+    test('ignores a tag expression inside a real script body', async () => {
+        const input = `<script>\n    var s = '${OPEN}';\n</script>\n<p>y</p>\n`;
+        expect(await formatStable(input)).toBe(unchanged(input));
+    });
+
+    // The sfmc.guide journey tools in the form that is deployed to a CloudPage.
+    test.each(['journey-tools-client.html', 'journey-lookup.html'])(
+        'keeps working JavaScript in the real-world sample %s',
+        async (name) => {
+            const input = readFixture(`script-region/${name}`);
+            const result = await formatStable(input, { filepath: 'content.html' });
+            // Same JavaScript before and after: equal syntax trees (no line
+            // comment has swallowed code), and the same number of comments.
+            expect(await syntaxOf(bodyOf(result))).toEqual(await syntaxOf(bodyOf(input)));
+            // The body was formatted: every line is indented inside the element.
+            expect(bodyOf(result)).not.toMatch(/\n[^\s\n]/);
+        },
+    );
+});
+
 // ── Handlebars (MCN) ─────────────────────────────────────────────────────────
 
 describe('Handlebars (MCN)', () => {

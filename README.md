@@ -166,6 +166,46 @@ AMPscript inside the body of a `<script>` or `<style>` element is left exactly a
 
 This means a single plugin handles all SFMC formatting in HTML email templates.
 
+### Script tags written by AMPscript
+
+Content Builder removes a `<script>` element from a content block when it is saved. A common way around it is to let AMPscript write the two tags when the page is rendered:
+
+```html
+%%=Concat("<", "script>")=%%
+    var name = '%%=v(@name)=%%';
+%%=Concat("<", "/script>")=%%
+```
+
+What the plugin does with it:
+
+- The code between the two expressions is formatted as JavaScript, the same way as the body of a real `<script>` element.
+- AMPscript inside that code is left as written, as in a real `<script>` element.
+- The two expressions stay AMPscript. They are never turned into real tags.
+- Code that is not valid JavaScript is left exactly as written.
+- Code that contains `</script` or `<!--` is left exactly as written.
+- With the Prettier option `embeddedLanguageFormatting: "off"`, the code is left exactly as written.
+- An opening expression without a closing one: everything after it is left exactly as written.
+- An expression that starts like a script tag but is not a complete one (for example `%%=Concat("<script", " src=x")=%%`): the text after it is left as written, up to the next closing expression.
+
+Recognised:
+
+- `Concat` with string arguments, in any letter case: `Concat`, `concat`, `CONCAT`.
+- Double or single quotes, and any spacing.
+- `Concat` inside `Concat`, for example `%%=Concat("<", Concat("scr", "ipt>"))=%%`.
+- The tag in any letter case, with or without a space before `>`.
+- Attributes on the opening tag, for example `type="text/javascript"`, `type="module"`, `defer`.
+
+Left as before (not recognised):
+
+- A tag with `runat=server`: that is server-side code, not a browser script.
+- A tag with another `type`, for example `type="text/x-template"`: the code is left as written.
+- A plain string without `Concat`, for example `%%="<script>"=%%`.
+- A tag built from variables or data, for example `%%=Concat("<", @tag)=%%`.
+- A tag spread over several separate expressions.
+- A tag built with other string functions, such as `Replace`, `Char` or `Substring`.
+- A tag written with `Output(...)` inside `%%[ ]%%`.
+- A tag written by SSJS.
+
 ## Handlebars (Marketing Cloud Next)
 
 Marketing Cloud Next templates use [Handlebars](https://developer.salesforce.com/docs/marketing/handlebars-for-marketing-cloud-next) `{{…}}` expressions. These can co-exist with classic AMPscript and HTML in a single `.html` file, or stand alone in a dedicated `.hbs` file. The plugin normalizes each Handlebars expression it finds in both file types.

@@ -17,6 +17,7 @@ import { printers as prettierEstreePrinters } from 'prettier/plugins/estree';
 import { formatDialect, transactsql } from 'sql-formatter';
 import { printAmpscriptNode, collectVariableMap } from './printer.js';
 import { isLosslessParse } from './ampscript-lossless.js';
+import { classifyScriptTag, evaluateConstant } from './script-region.js';
 import * as prettier from 'prettier';
 
 // ── SQL options ──────────────────────────────────────────────────────────────
@@ -588,6 +589,64 @@ function collectQuoteHints(body, isScript, preferredQuote, quoteHints) {
 }
 
 /**
+ * A browser script element whose tags are written by AMPscript: the indexes
+ * of the two inline expressions in `Document.children` (`close` is `undefined`
+ * when no closing expression follows), and whether its body is formatted as
+ * JavaScript or kept exactly as written.
+ *
+ * @typedef {object} ScriptRegion
+ * @property {number} open Index of the opening-tag expression.
+ * @property {number|undefined} close Index of the closing-tag expression.
+ * @property {'format'|'verbatim'} mode How the body is printed.
+ */
+
+/**
+ * Works out, for each inline expression of the document, whether its constant
+ * value is a browser script tag (see `classifyScriptTag`). A recovered parse
+ * of broken AMPscript is never evaluated.
+ *
+ * @param {object} documentNode Parsed Document node.
+ * @param {string} text Source text.
+ * @returns {Map.<number, string>} Child index → tag kind.
+ */
+function getScriptTagKinds(documentNode, text) {
+    const kinds = new Map();
+    for (const [index, child] of documentNode.children.entries()) {
+        if (child.type !== 'InlineExpression') {
+            continue;
+        }
+        const value = evaluateConstant(child.expression);
+        const kind = value === undefined ? undefined : classifyScriptTag(value);
+        if (kind !== undefined && isLosslessParse(child, text)) {
+            kinds.set(index, kind);
+        }
+    }
+    return kinds;
+}
+
+/**
+ * Finds the next placeholder whose expression writes a closing script tag.
+ *
+ * @param {string} html Document text with placeholders.
+ * @param {number} from Index to search from.
+ * @param {Map.<number, string>} tagKinds See `getScriptTagKinds`.
+ * @returns {{index: number, length: number, child: number}|undefined} Where the
+ * placeholder is and which child it stands for.
+ */
+function findClosingTagExpression(html, from, tagKinds) {
+    const placeholderRe = new RegExp(AMPSCRIPT_PH_RE.source, 'g');
+    placeholderRe.lastIndex = from;
+    let match;
+    while ((match = placeholderRe.exec(html)) !== null) {
+        const child = Number(match[1]);
+        if (tagKinds.get(child) === 'close') {
+            return { index: match.index, length: match[0].length, child };
+        }
+    }
+    return;
+}
+
+/**
  * Finds the AMPscript nodes that sit inside the body of a `<script>` or
  * `<style>` element. Those bodies are JavaScript / CSS source, so the AMPscript
  * in them must be emitted exactly as written instead of being reformatted.
@@ -599,9 +658,10 @@ function collectQuoteHints(body, isScript, preferredQuote, quoteHints) {
  *
  * @param {object} documentNode Parsed Document node.
  * @param {object} options Prettier's resolved options.
- * @returns {{verbatim: Set.<number>, quoteHints: Map.<number, string>}} Child
- * indexes to print verbatim, and the quote characters to append to the
- * placeholder of a child inside a string literal (see `collectQuoteHints`).
+ * @returns {{verbatim: Set.<number>, quoteHints: Map.<number, string>, regions: ScriptRegion[]}}
+ * Child indexes to print verbatim, the quote characters to append to the
+ * placeholder of a child inside a string literal (see `collectQuoteHints`),
+ * and the browser script elements whose tags are written by AMPscript.
  */
 function getRawTextInfo(documentNode, options) {
     if (options.__ampscriptRawTextInfo) {
@@ -609,7 +669,11 @@ function getRawTextInfo(documentNode, options) {
     }
     const verbatim = new Set();
     const quoteHints = new Map();
-    options.__ampscriptRawTextInfo = { verbatim, quoteHints };
+    /**
+     * @type {ScriptRegion[]}
+     */
+    const regions = [];
+    options.__ampscriptRawTextInfo = { verbatim, quoteHints, regions };
 
     const html = documentNode.children
         .map((child, index) =>
@@ -617,13 +681,60 @@ function getRawTextInfo(documentNode, options) {
         )
         .join('');
     const preferredQuote = options.singleQuote ? "'" : '"';
+    // A source that already uses the marker attribute could be mistaken for
+    // a stand-in element: leave such a document to the existing path.
+    const tagKinds = options.originalText.includes(REGION_MARKER)
+        ? new Map()
+        : getScriptTagKinds(documentNode, options.originalText);
 
     // Every tag is consumed quote-aware, so tag-like text inside an attribute
     // value belongs to its host tag. Comments are skipped so a commented-out
-    // opening tag is not mistaken for a real one.
-    const tagRe = /<!--|<(\/?)([a-zA-Z][^\s/>]*)(?:[^>"']|"[^"]*"|'[^']*')*>/g;
+    // opening tag is not mistaken for a real one. A placeholder matched on its
+    // own sits in HTML text: only there can AMPscript write a script tag.
+    const tagRe = new RegExp(
+        String.raw`<!--|<(\/?)([a-zA-Z][^\s/>]*)(?:[^>"']|"[^"]*"|'[^']*')*>|${AMPSCRIPT_PH}(\d+)END`,
+        'g',
+    );
     let tag;
     while ((tag = tagRe.exec(html)) !== null) {
+        if (tag[3] !== undefined) {
+            const open = Number(tag[3]);
+            const kind = tagKinds.get(open);
+            // `<!-- prettier-ignore -->` keeps the text after it as written anyway.
+            if (
+                kind === undefined ||
+                kind === 'close' ||
+                /<!--\s*prettier-ignore\s*-->\s*$/.test(html.slice(0, tag.index))
+            ) {
+                continue;
+            }
+            const bodyStart = tagRe.lastIndex;
+            const close = findClosingTagExpression(html, bodyStart, tagKinds);
+            const body = html.slice(bodyStart, close ? close.index : html.length);
+            for (const match of body.matchAll(AMPSCRIPT_PH_RE)) {
+                verbatim.add(Number(match[1]));
+            }
+            // `</script` or `<!--` in the body would end or change the element
+            // for the HTML parser (and the browser) before the closing expression.
+            const isFormatted =
+                kind === 'open' &&
+                close !== undefined &&
+                options.embeddedLanguageFormatting !== 'off' &&
+                !/<\/script|<!--/i.test(body);
+            if (isFormatted) {
+                collectQuoteHints(body, true, preferredQuote, quoteHints);
+            }
+            regions.push({
+                open,
+                close: close?.child,
+                mode: isFormatted ? 'format' : 'verbatim',
+            });
+            if (!close) {
+                break;
+            }
+            tagRe.lastIndex = close.index + close.length;
+            continue;
+        }
         if (tag[0] === '<!--') {
             const commentEnd = html.indexOf('-->', tagRe.lastIndex);
             if (commentEnd === -1) {
@@ -633,6 +744,17 @@ function getRawTextInfo(documentNode, options) {
             continue;
         }
         const name = tag[2].toLowerCase();
+        // Text in a textarea or title element is plain text, never a script.
+        if (!tag[1] && (name === 'textarea' || name === 'title')) {
+            const endRe = new RegExp(String.raw`</${name}(?=[\s/>])`, 'gi');
+            endRe.lastIndex = tagRe.lastIndex;
+            const end = endRe.exec(html);
+            if (!end) {
+                break;
+            }
+            tagRe.lastIndex = end.index;
+            continue;
+        }
         if (tag[1] || (name !== 'script' && name !== 'style')) {
             continue;
         }
@@ -652,6 +774,176 @@ function getRawTextInfo(documentNode, options) {
         tagRe.lastIndex = bodyEnd;
     }
     return options.__ampscriptRawTextInfo;
+}
+
+/**
+ * Attribute that marks the `<script>` element standing in for a script region
+ * in the HTML handed to Prettier; the region's number follows it.
+ */
+const REGION_MARKER = 'ampscriptregion';
+
+/**
+ * Downgrades a formatted script region to `verbatim` when its body is not
+ * valid JavaScript: Prettier would re-indent such a body instead of leaving it
+ * as written.
+ *
+ * @param {ScriptRegion[]} regions Regions of the document (changed in place).
+ * @param {string[]} htmlParts Text of each child, placeholders for AMPscript.
+ * @param {function(string, object): Promise.<import('prettier').Doc>} textToDocument
+ * Prettier's embed callback.
+ * @returns {Promise.<void>} Resolves once every region is checked.
+ */
+async function markUnparseableRegions(regions, htmlParts, textToDocument) {
+    for (const region of regions) {
+        if (region.mode !== 'format') {
+            continue;
+        }
+        // Prettier parses the body again when it formats the element; this
+        // first parse only finds out whether it can.
+        try {
+            await textToDocument(htmlParts.slice(region.open + 1, region.close).join(''), {
+                parser: 'babel',
+            });
+        } catch {
+            region.mode = 'verbatim';
+        }
+    }
+}
+
+/**
+ * Puts a marked `<script>` element in place of each script region in the HTML
+ * handed to Prettier, so Prettier lays it out like a real one. A formatted
+ * region keeps its body, which Prettier formats as JavaScript; a verbatim one
+ * gets an empty element, its body is put back as written later.
+ *
+ * @param {ScriptRegion[]} regions Regions of the document.
+ * @param {string[]} htmlParts Text of each child (changed in place).
+ * @returns {void}
+ */
+function writeRegionTags(regions, htmlParts) {
+    for (const [number, region] of regions.entries()) {
+        const openTag = `<script ${REGION_MARKER}${number}>`;
+        if (region.mode === 'format') {
+            htmlParts[region.open] = openTag;
+            htmlParts[region.close] = '</script>';
+            continue;
+        }
+        htmlParts[region.open] = `${openTag}</script>`;
+        const last = region.close ?? htmlParts.length - 1;
+        for (let index = region.open + 1; index <= last; index++) {
+            htmlParts[index] = '';
+        }
+    }
+}
+
+/**
+ * Flattens nested concatenations (plain arrays) and drops empty strings, so
+ * the parts of a printed element can be compared one by one. Groups, indents
+ * and other commands are kept as they are; the printed result is the same.
+ *
+ * @param {import('prettier').Doc[]} parts Parts of a concatenation.
+ * @returns {import('prettier').Doc[]} The flat parts.
+ */
+function flattenParts(parts) {
+    return parts.flatMap((part) => {
+        if (Array.isArray(part)) {
+            return flattenParts(part);
+        }
+        return part === '' ? [] : [part];
+    });
+}
+
+/**
+ * Finds the region number in the opening tag Prettier printed for a marked
+ * `<script>` element.
+ *
+ * @param {import('prettier').Doc} candidate A printed doc.
+ * @returns {number|undefined} The region number, when `candidate` is such a tag.
+ */
+function getRegionNumber(candidate) {
+    if (
+        candidate?.type !== 'group' ||
+        !Array.isArray(candidate.contents) ||
+        flattenParts(candidate.contents)[0] !== '<script'
+    ) {
+        return;
+    }
+    const markerRe = new RegExp(String.raw`^${REGION_MARKER}(\d+)$`);
+    let number;
+    prettier.doc.utils.traverseDoc(candidate.contents, (part) => {
+        const match = typeof part === 'string' && markerRe.exec(part);
+        if (match) {
+            number = Number(match[1]);
+        }
+    });
+    return number;
+}
+
+/**
+ * Swaps the tags of the marked `<script>` elements in Prettier's printed HTML
+ * for the AMPscript expressions that write them, and puts the body of a
+ * verbatim region back as written.
+ *
+ * @param {ScriptRegion[]} regions Regions of the document.
+ * @param {object[]} children Children of the Document node.
+ * @param {string} text Source text.
+ * @param {function(number): import('prettier').Doc} printChild Prints one child.
+ * @returns {{swapTags: function(import('prettier').Doc): import('prettier').Doc, assertComplete: function(): void}}
+ * `swapTags` for `mapDoc`; `assertComplete` throws when an element was not found in
+ * the expected shape (for example under `prettier-ignore`).
+ */
+function createRegionTagMapper(regions, children, text, printChild) {
+    const done = new Set();
+    return {
+        swapTags(printed) {
+            if (!Array.isArray(printed)) {
+                return printed;
+            }
+            const document = flattenParts(printed);
+            const at = document.findIndex((part) => getRegionNumber(part) !== undefined);
+            if (at === -1) {
+                return printed;
+            }
+            const number = getRegionNumber(document[at]);
+            // The closing tag comes as `"</script", ">"`, or as one string
+            // once Prettier has merged neighbouring strings.
+            const closeAt = document.findIndex(
+                (part, index) =>
+                    index > at &&
+                    (part === '</script>' || (part === '</script' && document[index + 1] === '>')),
+            );
+            if (closeAt === -1) {
+                return printed;
+            }
+            const closeLength = document[closeAt] === '</script>' ? 1 : 2;
+            const region = regions[number];
+            const opening = { ...document[at], contents: printChild(region.open) };
+            const closing = region.close === undefined ? '' : printChild(region.close);
+            let body = document.slice(at + 1, closeAt);
+            if (region.mode === 'verbatim') {
+                const bodyEnd =
+                    region.close === undefined ? text.length : children[region.close].start;
+                body = [
+                    prettier.doc.utils.replaceEndOfLine(
+                        text.slice(children[region.open].end, bodyEnd),
+                    ),
+                ];
+            }
+            done.add(number);
+            return [
+                ...document.slice(0, at),
+                opening,
+                ...body,
+                closing,
+                ...document.slice(closeAt + closeLength),
+            ];
+        },
+        assertComplete() {
+            if (done.size !== regions.length) {
+                throw new Error('script region not found in the printed HTML');
+            }
+        },
+    };
 }
 
 // ── Languages ────────────────────────────────────────────────────────────────
@@ -808,7 +1100,8 @@ export const printers = {
             const hasHandlebars = node.children.some(
                 (c) => c.type === 'Content' && c.value.includes('{{'),
             );
-            if (!hasHtml && !hasHandlebars) {
+            const hasScriptRegion = getRawTextInfo(node, options).regions.length > 0;
+            if (!hasHtml && !hasHandlebars && !hasScriptRegion) {
                 return;
             }
 
@@ -820,17 +1113,14 @@ export const printers = {
                 // Placeholders of AMPscript inside a JavaScript / CSS string
                 // literal carry extra quote characters (see `getRawTextInfo`).
                 const PH = AMPSCRIPT_PH;
-                const { quoteHints } = getRawTextInfo(node, options);
-                const htmlParts = [];
-
-                for (let index = 0; index < node.children.length; index++) {
-                    const child = node.children[index];
-                    if (child.type === 'Content') {
-                        htmlParts.push(child.value);
-                    } else {
-                        htmlParts.push(`${PH}${index}${quoteHints.get(index) ?? ''}END`);
-                    }
-                }
+                const { quoteHints, regions } = getRawTextInfo(node, options);
+                const htmlParts = node.children.map((child, index) =>
+                    child.type === 'Content'
+                        ? child.value
+                        : `${PH}${index}${quoteHints.get(index) ?? ''}END`,
+                );
+                await markUnparseableRegions(regions, htmlParts, textToDocument);
+                writeRegionTags(regions, htmlParts);
 
                 // Shield MCN Handlebars {{…}} from the HTML parser (which would
                 // otherwise collapse whitespace inside string literals). The
@@ -855,14 +1145,38 @@ export const printers = {
                     String.raw`(?:${PH}(\d+)(?:\\?['"])*END|${HANDLEBARS_PH}(\d+)END)`,
                     'g',
                 );
-                return prettier.doc.utils.mapDoc(htmlDocument, (d) => {
-                    if (typeof d !== 'string') {
-                        return d;
-                    }
-                    if (!d.includes(PH) && !d.includes(HANDLEBARS_PH)) {
-                        return d;
-                    }
+                const regionTags = createRegionTagMapper(
+                    regions,
+                    node.children,
+                    options.originalText,
+                    (index) => print(['children', index]),
+                );
+                let mapped;
+                try {
+                    mapped = prettier.doc.utils.mapDoc(htmlDocument, (d) => {
+                        if (typeof d !== 'string') {
+                            return regionTags.swapTags(d);
+                        }
+                        if (!d.includes(PH) && !d.includes(HANDLEBARS_PH)) {
+                            return d;
+                        }
+                        return replacePlaceholders(d);
+                    });
+                    regionTags.assertComplete();
+                } catch {
+                    // The printed HTML did not have the expected shape: fall
+                    // back to the plain printer, which keeps the body as written.
+                    return;
+                }
+                return mapped;
 
+                /**
+                 * Replaces the placeholders in one printed string.
+                 *
+                 * @param {string} d Printed string containing placeholders.
+                 * @returns {import('prettier').Doc} The string with AMPscript and Handlebars.
+                 */
+                function replacePlaceholders(d) {
                     const parts = [];
                     let last = 0;
                     let m;
@@ -882,7 +1196,7 @@ export const printers = {
                         parts.push(d.slice(last));
                     }
                     return parts.length === 1 ? parts[0] : parts;
-                });
+                }
             };
         },
 
