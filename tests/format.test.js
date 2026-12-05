@@ -625,6 +625,31 @@ describe('AMPscript inside script and style elements', () => {
         expect(await format(input, { singleQuote: false })).toBe(unchanged(input));
     });
 
+    test('adds no semicolon after AMPscript that stands alone as a statement', async () => {
+        const input =
+            '<script>\n    var a = 1;\n    %%[ set @x = 1 ]%%\n    %%=TreatAsContent(@code)=%%\n    if (a) {\n        %%[ set @y = 2 ]%%\n    }\n</script>\n';
+        expect(await format(input)).toBe(unchanged(input));
+    });
+
+    test('keeps a semicolon the source has after AMPscript', async () => {
+        const input = '<script>\n    %%[ set @x = 1 ]%%;\n    %%=v(@a)=%%;\n</script>\n';
+        expect(await format(input)).toBe(unchanged(input));
+    });
+
+    test('keeps a semicolon the source has at the start of the next line', async () => {
+        const input = '<script>\n%%=v(@a)=%%\n;[1, 2].forEach(f)\n</script>\n';
+        const once = await format(input);
+        expect(once).toBe('<script>\n    %%=v(@a)=%%;\n    [1, 2].forEach(f);\n</script>\n');
+        expect(await format(once)).toBe(once);
+    });
+
+    test('still adds semicolons to JavaScript statements that contain AMPscript', async () => {
+        const input = '<script>\nvar n = %%=v(@n)=%%\nfoo(%%=v(@a)=%%)\n</script>\n';
+        expect(await format(input)).toBe(
+            '<script>\n    var n = %%=v(@n)=%%;\n    foo(%%=v(@a)=%%);\n</script>\n',
+        );
+    });
+
     test('keeps the CSS string delimiter', async () => {
         const input =
             "<style>\n    .a::before {\n        content: \"%%=Lookup('DE','f','k',@v)=%%\";\n    }\n</style>\n";

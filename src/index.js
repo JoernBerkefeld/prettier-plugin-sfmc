@@ -1159,12 +1159,12 @@ export const printers = {
                 try {
                     mapped = prettier.doc.utils.mapDoc(htmlDocument, (d) => {
                         if (typeof d !== 'string') {
-                            return regionTags.swapTags(d);
+                            return regionTags.swapTags(dropAddedSemicolon(d));
                         }
                         if (!d.includes(PH) && !d.includes(HANDLEBARS_PH)) {
                             return d;
                         }
-                        return replacePlaceholders(d);
+                        return dropAddedSemicolon(replacePlaceholders(d));
                     });
                     regionTags.assertComplete();
                 } catch {
@@ -1178,6 +1178,30 @@ export const printers = {
                 return options.originalText.endsWith('\n')
                     ? [mapped, prettier.doc.builders.hardline]
                     : mapped;
+
+                /**
+                 * A placeholder that stands alone as a JavaScript statement gets
+                 * a `;` from Prettier. Drop it when the source has none after
+                 * the AMPscript, so `%%[ set @x = 1 ]%%` does not become
+                 * `%%[ set @x = 1 ]%%;`.
+                 *
+                 * @param {import('prettier').Doc} d A printed doc.
+                 * @returns {import('prettier').Doc} The doc, without an added `;`.
+                 */
+                function dropAddedSemicolon(d) {
+                    if (!Array.isArray(d)) {
+                        return d;
+                    }
+                    const parts = flattenParts(d);
+                    const child = parts[0]?.label?.ampscriptChild;
+                    if (child === undefined || parts.length !== 2 || parts[1] !== ';') {
+                        return d;
+                    }
+                    const after = options.originalText.slice(node.children[child].end);
+                    // Also a `;` at the start of a later line: the guard before a
+                    // line that begins with `[`, `(` or a backtick.
+                    return /^\s*;/.test(after) ? d : parts[0];
+                }
 
                 /**
                  * Replaces the placeholders in one printed string.
@@ -1197,7 +1221,13 @@ export const printers = {
                         if (m[1] === undefined) {
                             parts.push(handlebarsTokens[Number(m[2])]);
                         } else {
-                            parts.push(print(['children', Number(m[1])]));
+                            const child = Number(m[1]);
+                            parts.push(
+                                prettier.doc.builders.label(
+                                    { ampscriptChild: child },
+                                    print(['children', child]),
+                                ),
+                            );
                         }
                         last = m.index + m[0].length;
                     }
