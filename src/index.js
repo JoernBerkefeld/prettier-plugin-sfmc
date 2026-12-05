@@ -921,8 +921,12 @@ function createRegionTagMapper(regions, children, text, printChild) {
             const closing = region.close === undefined ? '' : printChild(region.close);
             let body = document.slice(at + 1, closeAt);
             if (region.mode === 'verbatim') {
+                // Without a closing expression the body runs to the end; the
+                // document's final line break is added by the caller.
                 const bodyEnd =
-                    region.close === undefined ? text.length : children[region.close].start;
+                    region.close === undefined
+                        ? text.replace(/\r?\n$/, '').length
+                        : children[region.close].start;
                 body = [
                     prettier.doc.utils.replaceEndOfLine(
                         text.slice(children[region.open].end, bodyEnd),
@@ -1168,7 +1172,12 @@ export const printers = {
                     // back to the plain printer, which keeps the body as written.
                     return;
                 }
-                return mapped;
+                // Prettier's HTML printer ends a document with a line break; the
+                // embed loses it. Keep it when the source has one: without it
+                // Prettier reads the last line of text differently on the next run.
+                return options.originalText.endsWith('\n')
+                    ? [mapped, prettier.doc.builders.hardline]
+                    : mapped;
 
                 /**
                  * Replaces the placeholders in one printed string.

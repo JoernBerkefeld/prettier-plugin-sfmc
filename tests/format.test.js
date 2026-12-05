@@ -47,15 +47,14 @@ async function formatSql(code, options = {}) {
 }
 
 /**
- * The HTML embed path prints no final newline (existing behaviour for every
- * document that contains HTML), so "unchanged" means: identical to the input
- * apart from that last line break.
+ * Expected output for a document that formatting must leave as it is. The
+ * final line break of the source is kept, like everything else.
  *
- * @param {string} input Source text ending in a line break.
- * @returns {string} The input without its final line break.
+ * @param {string} input Source text.
+ * @returns {string} The same text.
  */
 function unchanged(input) {
-    return input.replace(/\n$/, '');
+    return input;
 }
 
 // ── Parser: basic document structure ─────────────────────────────────────────
@@ -495,6 +494,27 @@ describe('HTML embedding', () => {
 
 // ── Inline expressions in long lines of plain text (SMS and the like) ────────
 
+describe('final line break of HTML documents', () => {
+    test('keeps the final line break of the source', async () => {
+        expect(await format('<p>%%=v(@a)=%%</p>\n')).toBe('<p>%%= v(@a) =%%</p>\n');
+    });
+
+    test('adds none when the source has none', async () => {
+        expect(await format('<p>%%=v(@a)=%%</p>')).toBe('<p>%%= v(@a) =%%</p>');
+    });
+
+    // Without the line break, Prettier joins the last line of text to the
+    // link on the next run.
+    test.each([
+        `<a title='%%=Concat("<", "b>")=%%'>x</a>\nsome    text\n%%=v(@a)=%%\n`,
+        '<a title="t">x</a>\nsome    text\n',
+    ])('formats text after an inline element the same on a second run: %s', async (input) => {
+        const once = await format(input);
+        expect(await format(once)).toBe(once);
+        expect(once).toContain('</a>\nsome text');
+    });
+});
+
 describe('inline expressions in a line of text longer than printWidth', () => {
     const sms =
         'Hello %%=v(@firstName)=%%, your verification code for the Northern Trail Outfitters account is %%=v(@code)=%%. It expires in 10 minutes.';
@@ -559,7 +579,7 @@ describe('AMPscript inside script and style elements', () => {
 
     test('still formats the JavaScript around verbatim AMPscript', async () => {
         const input = "<script>\nvar   x='%%=v(@a)=%%'\n</script>\n";
-        expect(await format(input)).toBe("<script>\n    var x = '%%=v(@a)=%%';\n</script>");
+        expect(await format(input)).toBe("<script>\n    var x = '%%=v(@a)=%%';\n</script>\n");
     });
 
     test('keeps a multi-line block inside a script body as written', async () => {
@@ -572,14 +592,14 @@ describe('AMPscript inside script and style elements', () => {
     test('leaves AMPscript inside a style element untouched', async () => {
         const input = '<style>\n    .a { width: %%=v(@w)=%%px; }\n</style>\n';
         expect(await format(input)).toBe(
-            '<style>\n    .a {\n        width: %%=v(@w)=%%px;\n    }\n</style>',
+            '<style>\n    .a {\n        width: %%=v(@w)=%%px;\n    }\n</style>\n',
         );
     });
 
     test('does not apply variable casing to verbatim AMPscript', async () => {
         const input = "<p>%%=v(@Name)=%%</p>\n<script>\n    var x = '%%=v(@NAME)=%%';\n</script>\n";
         expect(await format(input)).toBe(
-            "<p>%%= v(@Name) =%%</p>\n<script>\n    var x = '%%=v(@NAME)=%%';\n</script>",
+            "<p>%%= v(@Name) =%%</p>\n<script>\n    var x = '%%=v(@NAME)=%%';\n</script>\n",
         );
     });
 
@@ -587,7 +607,7 @@ describe('AMPscript inside script and style elements', () => {
         const input =
             "<script>\n    var x = '%%=v(@a)=%%';\n</script>\n<p>%%=v(@a)=%%</p>\n<!-- <script> -->\n<p>%%=v(@b)=%%</p>\n";
         expect(await format(input)).toBe(
-            "<script>\n    var x = '%%=v(@a)=%%';\n</script>\n<p>%%= v(@a) =%%</p>\n<!-- <script> -->\n<p>%%= v(@b) =%%</p>",
+            "<script>\n    var x = '%%=v(@a)=%%';\n</script>\n<p>%%= v(@a) =%%</p>\n<!-- <script> -->\n<p>%%= v(@b) =%%</p>\n",
         );
     });
 
@@ -639,7 +659,7 @@ describe('AMPscript inside script and style elements', () => {
         const input =
             '<a title="<script>" href="%%=v(@a)=%%">%%=v(@b)=%%</a>\n<p>%%=v(@c)=%%</p>\n<script>var q=1;</script>\n';
         expect(await format(input)).toBe(
-            '<a title="<script>" href="%%= v(@a) =%%">%%= v(@b) =%%</a>\n<p>%%= v(@c) =%%</p>\n<script>\n    var q = 1;\n</script>',
+            '<a title="<script>" href="%%= v(@a) =%%">%%= v(@b) =%%</a>\n<p>%%= v(@c) =%%</p>\n<script>\n    var q = 1;\n</script>\n',
         );
     });
 
@@ -647,20 +667,22 @@ describe('AMPscript inside script and style elements', () => {
         const input =
             "<script-loader>%%=v(@a)=%%</script-loader><style-guide>%%=v(@b)=%%</style-guide>\n<script>var q='%%=v(@c)=%%';</script>\n";
         expect(await format(input)).toBe(
-            "<script-loader>%%= v(@a) =%%</script-loader><style-guide>%%= v(@b) =%%</style-guide>\n<script>\n    var q = '%%=v(@c)=%%';\n</script>",
+            "<script-loader>%%= v(@a) =%%</script-loader><style-guide>%%= v(@b) =%%</style-guide>\n<script>\n    var q = '%%=v(@c)=%%';\n</script>\n",
         );
     });
 
     test('control: AMPscript in attribute values and HTML text is still formatted', async () => {
         const input = '<a href="%%=RedirectTo(@url)=%%">%%=v(@name)=%%</a>\n';
-        expect(await format(input)).toBe('<a href="%%= RedirectTo(@url) =%%">%%= v(@name) =%%</a>');
+        expect(await format(input)).toBe(
+            '<a href="%%= RedirectTo(@url) =%%">%%= v(@name) =%%</a>\n',
+        );
     });
 
     test('control: AMPscript script tag bodies are still formatted', async () => {
         const input =
             '<script runat="server" language="ampscript">\nset @x=1\n</script>\n<p>%%=v(@x)=%%</p>\n';
         expect(await format(input)).toBe(
-            '<script runat="server" language="ampscript">\n    set @x = 1\n</script>\n<p>%%= v(@x) =%%</p>',
+            '<script runat="server" language="ampscript">\n    set @x = 1\n</script>\n<p>%%= v(@x) =%%</p>\n',
         );
     });
 
@@ -748,7 +770,7 @@ describe('browser script written by AMPscript', () => {
     test('formats the body as JavaScript and keeps the tags as AMPscript', async () => {
         const result = await formatStable(`<p>x</p>\n${OPEN}${BODY}${CLOSE}\n`);
         expect(result).toBe(
-            `<p>x</p>\n%%= Concat('<', 'script>') =%%${FORMATTED_BODY}%%= Concat('<', '/script>') =%%`,
+            `<p>x</p>\n%%= Concat('<', 'script>') =%%${FORMATTED_BODY}%%= Concat('<', '/script>') =%%\n`,
         );
     });
 
@@ -807,14 +829,14 @@ describe('browser script written by AMPscript', () => {
     test('indents the element like a real script element', async () => {
         const result = await formatStable(`<div>\n${OPEN}\nvar a=1\n${CLOSE}\n</div>\n`);
         expect(result).toBe(
-            "<div>\n    %%= Concat('<', 'script>') =%%\n        var a = 1;\n    %%= Concat('<', '/script>') =%%\n</div>",
+            "<div>\n    %%= Concat('<', 'script>') =%%\n        var a = 1;\n    %%= Concat('<', '/script>') =%%\n</div>\n",
         );
     });
 
     test('formats a document without other HTML', async () => {
         const result = await formatStable(`${OPEN}\nvar a=1\n${CLOSE}\n`);
         expect(result).toBe(
-            "%%= Concat('<', 'script>') =%%\n    var a = 1;\n%%= Concat('<', '/script>') =%%",
+            "%%= Concat('<', 'script>') =%%\n    var a = 1;\n%%= Concat('<', '/script>') =%%\n",
         );
     });
 
@@ -822,7 +844,7 @@ describe('browser script written by AMPscript', () => {
         const body = '\n  var a = ;\n      if (x {\n';
         const result = await formatStable(`<p>x</p>\n${OPEN}${body}${CLOSE}\n<p>after</p>\n`);
         expect(result).toBe(
-            `<p>x</p>\n%%= Concat('<', 'script>') =%%${body}%%= Concat('<', '/script>') =%%\n<p>after</p>`,
+            `<p>x</p>\n%%= Concat('<', 'script>') =%%${body}%%= Concat('<', '/script>') =%%\n<p>after</p>\n`,
         );
     });
 
@@ -838,7 +860,7 @@ describe('browser script written by AMPscript', () => {
             `<p>x</p>\n%%=Concat("<script", " src=x")=%%${body}${CLOSE}\n<p>   y   </p>\n`,
         );
         expect(result).toBe(
-            `<p>x</p>\n%%= Concat('<script', ' src=x') =%%${body}%%= Concat('<', '/script>') =%%\n<p>y</p>`,
+            `<p>x</p>\n%%= Concat('<script', ' src=x') =%%${body}%%= Concat('<', '/script>') =%%\n<p>y</p>\n`,
         );
     });
 
@@ -878,6 +900,12 @@ describe('browser script written by AMPscript', () => {
         expect(result).not.toContain('    var a = 1;');
     });
 
+    test('keeps everything after an opening tag as written without a final line break', async () => {
+        const rest = '\n  var a=1\n<p>   y   </p>';
+        const result = await formatStable(`<p>x</p>\n${OPEN}${rest}`);
+        expect(result).toBe(`<p>x</p>\n%%= Concat('<', 'script>') =%%${rest}`);
+    });
+
     // Not a clean closing tag, so the opening one has no closing expression.
     test('does not accept a closing value with extra text as the closing tag', async () => {
         const rest = '\nvar a=1\n%%=Concat("<", "/script> x")=%%\n<p>   y   </p>\n';
@@ -898,13 +926,13 @@ describe('browser script written by AMPscript', () => {
             `<p>x</p>\n%%=Concat("<", "script runat=server>")=%%\nvar a=1\n${CLOSE}\n`,
         );
         expect(result).toBe(
-            "<p>x</p>\n%%= Concat('<', 'script runat=server>') =%% var a=1 %%= Concat('<', '/script>') =%%",
+            "<p>x</p>\n%%= Concat('<', 'script runat=server>') =%% var a=1 %%= Concat('<', '/script>') =%%\n",
         );
     });
 
     test('does not change an unrelated Concat', async () => {
         const result = await formatStable('<p>x</p>\n%%=Concat("a", "b")=%%\nsome    text\n');
-        expect(result).toBe("<p>x</p>\n%%= Concat('a', 'b') =%% some text");
+        expect(result).toBe("<p>x</p>\n%%= Concat('a', 'b') =%% some text\n");
     });
 
     test('ignores a tag expression inside an attribute value', async () => {
@@ -1436,6 +1464,7 @@ describe('syntactically broken AMPscript', () => {
             '        set @c = 1',
             '    endif',
             ']%%',
+            '',
         ].join('\n');
         expect(await formatHtml(input)).toBe(expected);
     });
